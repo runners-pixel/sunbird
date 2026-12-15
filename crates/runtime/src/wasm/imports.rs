@@ -1160,6 +1160,14 @@ impl gateway_send::Host for Guest {
       };
       Ok(Ok(self.table.push(GatewaySendHook { id })?))
    }
+
+   fn send(&mut self, op: u32, d: String) -> wasmtime::Result<Result<(), gateway_send::SendError>> {
+      if crate::gateway::send_frame(op, &d) {
+         Ok(Ok(()))
+      } else {
+         Ok(Err(gateway_send::SendError::Refused))
+      }
+   }
 }
 
 impl gateway_send::HostSendHook for Guest {

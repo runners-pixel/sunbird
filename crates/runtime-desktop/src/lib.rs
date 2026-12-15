@@ -1348,6 +1348,10 @@ impl Platform for Desktop {
       gateway_send::inject_raw(event, data, expires);
    }
 
+   fn send_gateway_frame(&self, frame_json: &str) {
+      gateway_send::send_raw(frame_json);
+   }
+
    fn started(&self, _first_run: bool, _plugins: &[String]) {
       // The start thread usually gets here before Discord's first frame, so a
       // hidden saved theme doesn't flash.

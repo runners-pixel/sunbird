@@ -864,6 +864,10 @@ pub trait Platform: Sync {
    /// the platform can, instead of waiting for the next dispatch.
    fn deliver(&self, _event: &str, _data: &str, _expires: Instant) {}
 
+   /// Queues an outgoing gateway frame `frame_json` to be sent immediately on
+   /// the client's active gateway socket. Desktop only.
+   fn send_gateway_frame(&self, _frame_json: &str) {}
+
    /// A plugin hook changed the text of a message from `original` to `shown`.
    fn rewritten(&self, _original: String, _shown: String) {}
 

@@ -24,6 +24,7 @@ use sunbird::plugin::{
    gateway_send::{
       SendHook,
       intercept as intercept_send,
+      send as send_gateway,
    },
    host::{
       defer,
@@ -79,6 +80,7 @@ const OAUTH_REDIRECT_URI: &str = "urn:ietf:wg:oauth:2.0:oob";
 const THREE_MONTHS_SECONDS: u64 = 60 * 60 * 24 * 30 * 3;
 const ACTIVITY_TYPE_WATCHING: u32 = 3;
 const TOKENS_STORAGE_KEY: &str = "oauth_tokens";
+const DEFAULT_BASE_PRESENCE: &str = r#"{"since":null,"activities":[],"status":"online","afk":false}"#;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -243,6 +245,7 @@ struct OAuthDialogState {
 thread_local! {
    static SEND_HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
    static CURRENT_ACTIVITY: RefCell<Option<String>> = const { RefCell::new(None) };
+   static LAST_BASE_PRESENCE: RefCell<Option<String>> = const { RefCell::new(None) };
    static POLL_GEN: Cell<u64> = const { Cell::new(0) };
    static IMAGE_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
    static TMDB_DETAILS_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
@@ -1326,8 +1329,57 @@ async fn create_activity(
    }
 }
 
+fn merge_presence(base_d: &str, activity: Option<&str>) -> Option<(String, String)> {
+   let root = JsonValue::parse(base_d)?;
+   let mut kept = Vec::new();
+   if let Some(activities) = root.get("activities") {
+      for item in activities.items() {
+         let is_trakt = item
+            .get("application_id")
+            .and_then(|v| v.text())
+            .is_some_and(|id| id == TRAKT_APP_ID);
+         if !is_trakt {
+            kept.push(item.to_text());
+         }
+      }
+   }
+
+   if !root.set("activities", &format!("[{}]", kept.join(","))) {
+      return None;
+   }
+   let clean_base = root.to_text();
+
+   if let Some(activity_json) = activity {
+      kept.push(activity_json.to_owned());
+      if !root.set("activities", &format!("[{}]", kept.join(","))) {
+         return None;
+      }
+   }
+
+   Some((clean_base, root.to_text()))
+}
+
+fn push_presence_now() {
+   let base = LAST_BASE_PRESENCE
+      .with_borrow(Clone::clone)
+      .unwrap_or_else(|| DEFAULT_BASE_PRESENCE.to_owned());
+   let current = CURRENT_ACTIVITY.with_borrow(Clone::clone);
+   let Some((_, merged)) = merge_presence(&base, current.as_deref()) else {
+      return;
+   };
+   if let Err(err) = send_gateway(SendOp::PresenceUpdate.op(), &merged) {
+      log_write(
+         Level::Warn,
+         &format!("TraktRichPresence: failed to send presence update: {}", err.name()),
+      );
+   }
+}
+
 fn clear_activity() {
-   CURRENT_ACTIVITY.set(None);
+   let had_activity = CURRENT_ACTIVITY.with_borrow_mut(|slot| slot.take().is_some());
+   if had_activity {
+      push_presence_now();
+   }
 }
 
 fn format_iso8601_utc(ms: u64) -> String {
@@ -1443,11 +1495,15 @@ async fn update_presence() {
    .await;
 
    let json = activity.to_json();
-   log_write(
-      Level::Debug,
-      &format!("TraktRichPresence: updated activity ({})", activity.name),
-   );
-   CURRENT_ACTIVITY.set(Some(json));
+   let changed = CURRENT_ACTIVITY.with_borrow(|slot| slot.as_deref() != Some(json.as_str()));
+   if changed {
+      log_write(
+         Level::Debug,
+         &format!("TraktRichPresence: updated activity ({})", activity.name),
+      );
+      CURRENT_ACTIVITY.set(Some(json));
+      push_presence_now();
+   }
 }
 
 fn restart_poll_loop() {
@@ -1463,7 +1519,7 @@ struct TraktRichPresence;
    tags: Hook,
    grants: [http, discord_write, gateway_send],
    description: "Sets a Discord rich presence based on your current Trakt watching status.",
-   version: "0.1.0",
+   version: "0.2.0",
    author: "Oggetto (ported to Sunbird)",
 )]
 impl Plugin for TraktRichPresence {
@@ -1499,31 +1555,11 @@ impl Plugin for TraktRichPresence {
       }
 
       let current = CURRENT_ACTIVITY.with_borrow(Clone::clone);
-      let Some(root) = JsonValue::parse(&d) else {
+      let Some((clean_base, merged)) = merge_presence(&d, current.as_deref()) else {
          return Verdict::Keep;
       };
-
-      let mut kept = Vec::new();
-      if let Some(activities) = root.get("activities") {
-         for item in activities.items() {
-            let is_trakt = item
-               .get("application_id")
-               .and_then(|v| v.text())
-               .is_some_and(|id| id == TRAKT_APP_ID);
-            if !is_trakt {
-               kept.push(item.to_text());
-            }
-         }
-      }
-
-      if let Some(activity_json) = current {
-         kept.push(activity_json);
-      }
-
-      if !root.set("activities", &format!("[{}]", kept.join(","))) {
-         return Verdict::Keep;
-      }
-      Verdict::Replace(root.to_text())
+      LAST_BASE_PRESENCE.set(Some(clean_base));
+      Verdict::Replace(merged)
    }
 
    async fn setting_changed(key: String, _value: SettingValue) {

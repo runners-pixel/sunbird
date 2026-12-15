@@ -341,6 +341,24 @@ struct FrameOp {
    op: u32,
 }
 
+/// Queues an outgoing gateway frame with opcode `op` and JSON payload `d_json`
+/// to be sent immediately on the client's active gateway socket. Refuses
+/// [`BLOCKED_SEND_OPS`] and invalid JSON.
+#[must_use]
+pub fn send_frame(op: u32, d_json: &str) -> bool {
+   if BLOCKED_SEND_OPS.contains(&op) {
+      return false;
+   }
+   if serde_json::value::RawValue::from_string(d_json.to_owned()).is_err() {
+      return false;
+   }
+   let frame = format!(r#"{{"op":{op},"d":{d_json}}}"#);
+   if let Some(state) = crate::state() {
+      state.platform().send_gateway_frame(&frame);
+   }
+   true
+}
+
 /// Runs the JS send hooks for the frame's opcode, then the wasm ones on what
 /// they left.
 #[must_use]

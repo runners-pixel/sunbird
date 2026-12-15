@@ -37,7 +37,10 @@ use phoenix_sigs::{
       WS_MESSAGE_TEXT_TAG,
    },
 };
-use serde::Serialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 use serde_json::value::RawValue;
 
 use crate::{
@@ -102,6 +105,26 @@ struct Stream {
 
 static FRAMES: Mutex<VecDeque<Frame>> = Mutex::new(VecDeque::new());
 static STREAMS: Mutex<Vec<Stream>> = Mutex::new(Vec::new());
+
+const MAX_OUTGOING_QUEUE: usize = 32;
+const TRIGGER_TTL: Duration = Duration::from_secs(5);
+const HEARTBEAT_REQUEST: &str = r#"{"op":1,"d":null}"#;
+const HEARTBEAT_ACK: &str = r#"{"op":11,"d":null}"#;
+
+#[derive(Deserialize)]
+struct OutgoingOp {
+   op: u32,
+}
+
+struct OutgoingState {
+   queue:        VecDeque<String>,
+   triggered_at: Option<Instant>,
+}
+
+static OUTGOING: Mutex<OutgoingState> = Mutex::new(OutgoingState {
+   queue:        VecDeque::new(),
+   triggered_at: None,
+});
 
 #[derive(Serialize)]
 struct Dispatch<'a, T> {
@@ -228,6 +251,47 @@ pub fn inject_raw(event: &str, data: &str, expires: Instant) {
    if let Ok(frame) = encode_dispatch(event, &raw) {
       queue_frame(frame, expires);
    }
+}
+
+/// Queues an outgoing gateway frame `frame_json` to be sent immediately on the
+/// active gateway socket by prompting the gateway task with a synthetic
+/// server heartbeat request (`op: 1`) and swapping its reply in
+/// `start_send_detour`.
+pub fn send_raw(frame_json: &str) {
+   if INSTALLED.get().is_none() || POLL_NEXT[0].get().is_none() {
+      return;
+   }
+   let should_trigger = {
+      let mut outgoing = OUTGOING.lock().unwrap_or_else(PoisonError::into_inner);
+      if outgoing.queue.len() >= MAX_OUTGOING_QUEUE {
+         outgoing.queue.pop_front();
+      }
+      outgoing.queue.push_back(frame_json.to_owned());
+      let ready = outgoing
+         .triggered_at
+         .is_none_or(|at| at.elapsed() >= TRIGGER_TTL);
+      if ready {
+         outgoing.triggered_at = Some(Instant::now());
+      }
+      ready
+   };
+   if should_trigger {
+      queue_frame(HEARTBEAT_REQUEST.to_owned(), Instant::now() + TRIGGER_TTL);
+   }
+}
+
+fn take_pending_outgoing() -> Option<(String, bool)> {
+   let mut outgoing = OUTGOING.lock().unwrap_or_else(PoisonError::into_inner);
+   if !outgoing
+      .triggered_at
+      .is_some_and(|at| at.elapsed() < TRIGGER_TTL)
+   {
+      return None;
+   }
+   let frame = outgoing.queue.pop_front()?;
+   let more = !outgoing.queue.is_empty();
+   outgoing.triggered_at = more.then(Instant::now);
+   Some((frame, more))
 }
 
 fn encode_dispatch(event: &str, data: &impl Serialize) -> serde_json::Result<String> {
@@ -413,6 +477,17 @@ unsafe extern "C" fn start_send_detour(
             return;
          };
          if !text.trim_start().starts_with('{') {
+            return;
+         }
+         if serde_json::from_str::<OutgoingOp>(text).is_ok_and(|frame| frame.op == 1)
+            && let Some((replacement, more)) = take_pending_outgoing()
+         {
+            // SAFETY: msg.payload is an owned host String.
+            unsafe { replace_host_string(&mut msg.payload, replacement.as_bytes(), installed) };
+            queue_frame(HEARTBEAT_ACK.to_owned(), Instant::now() + TRIGGER_TTL);
+            if more {
+               queue_frame(HEARTBEAT_REQUEST.to_owned(), Instant::now() + TRIGGER_TTL);
+            }
             return;
          }
          match observe_send(text) {

@@ -121,6 +121,11 @@ interface gateway-send {
    /// store stays busy for 20 ms, that runs past 100 ms of CPU, or that traps, lets the frame go
    /// out as the hooks before it left it.
    intercept: func(tag: u32, op: u32) -> result<send-hook, send-error>;
+
+   /// Queues an outgoing gateway frame with opcode `op` and JSON payload `d` to be sent
+   /// immediately on the client's active gateway socket. Desktop only. Identify (2) and
+   /// Resume (6) are refused.
+   send: func(op: u32, d: string) -> result<_, send-error>;
 }
 
 interface gateway-send-handler {

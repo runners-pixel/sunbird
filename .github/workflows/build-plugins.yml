@@ -41,3 +41,22 @@ jobs:
           name: trakt-rich-presence-wasm
           path: dist/trakt-rich-presence.wasm
           if-no-files-found: error
+
+  build-windows-loader:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build phoenix-loader (Windows x86_64)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release -p phoenix-loader
+          Get-Item target\release\phoenix.dll | Select-Object Name, Length
+
+      - name: Upload phoenix.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phoenix-windows-x86_64-dll
+          path: target/release/phoenix.dll
+          if-no-files-found: error
