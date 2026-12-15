@@ -128,13 +128,58 @@ struct OutgoingPresence {
    activities: Vec<OutgoingActivity>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct OutgoingActivity {
    application_id: Option<String>,
+   #[serde(rename = "type")]
+   kind:           Option<u32>,
+   details:        Option<String>,
+   details_url:    Option<String>,
+   state:          Option<String>,
+   state_url:      Option<String>,
+   timestamps:     Option<OutgoingTimestamps>,
+   assets:         Option<OutgoingAssets>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OutgoingTimestamps {
+   #[serde(skip_serializing_if = "Option::is_none")]
+   start: Option<u64>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   end:   Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OutgoingAssets {
+   #[serde(skip_serializing_if = "Option::is_none")]
+   large_image: Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   large_text:  Option<String>,
+}
+
+#[derive(Serialize)]
+struct RpcActivity {
+   #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+   kind:        Option<u32>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   details:     Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   details_url: Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   state:       Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   state_url:   Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   timestamps:  Option<OutgoingTimestamps>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   assets:      Option<OutgoingAssets>,
 }
 
 enum IpcCommand {
-   Set { app_id: String },
+   Set {
+      app_id:   String,
+      activity: OutgoingActivity,
+   },
    Clear,
 }
 
@@ -278,14 +323,14 @@ pub fn send_raw(frame_json: &str) {
    if parsed.op != 3 {
       return;
    }
-   let app_id = parsed.d.and_then(|d| {
-      d.activities
-         .into_iter()
-         .rev()
-         .find_map(|act| act.application_id.filter(|id| !id.is_empty()))
+   let matched = parsed.d.and_then(|d| {
+      d.activities.into_iter().rev().find_map(|act| {
+         let app_id = act.application_id.as_deref()?;
+         (!app_id.is_empty()).then(|| (app_id.to_owned(), act))
+      })
    });
-   let cmd = match app_id {
-      Some(app_id) => IpcCommand::Set { app_id },
+   let cmd = match matched {
+      Some((app_id, activity)) => IpcCommand::Set { app_id, activity },
       None => IpcCommand::Clear,
    };
    let tx = IPC_TX.get_or_init(|| {
@@ -423,6 +468,73 @@ fn ipc_connect(app_id: &str, want_user: Option<&str>) -> Option<(Option<String>,
    None
 }
 
+fn pad_rpc_text(text: Option<String>) -> Option<String> {
+   let value = text?;
+   if value.is_empty() {
+      return None;
+   }
+   if value.chars().count() < 2 {
+      Some(format!("{value} "))
+   } else {
+      Some(value)
+   }
+}
+
+fn rpc_image_key(raw: String) -> String {
+   if let Some(rest) = raw.strip_prefix("mp:external/") {
+      if let Some(idx) = rest.find("/https/") {
+         return format!("https://{}", &rest[idx + "/https/".len()..]);
+      }
+      if let Some(idx) = rest.find("/http/") {
+         return format!("http://{}", &rest[idx + "/http/".len()..]);
+      }
+   }
+   if raw.bytes().all(|b| b.is_ascii_digit()) {
+      return "trakt-large".to_owned();
+   }
+   raw
+}
+
+fn to_rpc_activity(activity: &OutgoingActivity, include_urls: bool) -> RpcActivity {
+   let assets = activity.assets.as_ref().map(|a| {
+      OutgoingAssets {
+         large_image: a.large_image.clone().map(rpc_image_key),
+         large_text:  pad_rpc_text(a.large_text.clone()),
+      }
+   });
+   RpcActivity {
+      kind: activity.kind,
+      details: pad_rpc_text(activity.details.clone()),
+      details_url: if include_urls {
+         activity.details_url.clone()
+      } else {
+         None
+      },
+      state: pad_rpc_text(activity.state.clone()),
+      state_url: if include_urls {
+         activity.state_url.clone()
+      } else {
+         None
+      },
+      timestamps: activity.timestamps.clone(),
+      assets,
+   }
+}
+
+fn send_ipc_set_activity(
+   stream: &mut IpcStream,
+   pid: u32,
+   seq: u64,
+   activity: &RpcActivity,
+) -> std::io::Result<String> {
+   let act_json = serde_json::to_string(activity).unwrap_or_else(|_| "{}".to_owned());
+   let payload = format!(
+      r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":{act_json}}},"nonce":"{seq}"}}"#
+   );
+   ipc_write(stream, IPC_OP_FRAME, &payload)?;
+   ipc_read_body(stream)
+}
+
 fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
    let pid = std::process::id();
    let mut conn: Option<(String, Option<String>, IpcStream)> = None;
@@ -435,7 +547,7 @@ fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
       }
 
       match cmd {
-         IpcCommand::Set { app_id } => {
+         IpcCommand::Set { app_id, activity } => {
             let want_user = current_front_user();
             if conn.as_ref().is_some_and(|(id, user, _)| {
                id != &app_id || (want_user.is_some() && user.as_deref() != want_user.as_deref())
@@ -447,14 +559,9 @@ fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
                   .map(|(user, stream)| (app_id.clone(), user, stream));
             }
             seq = seq.wrapping_add(1);
-            // Discord RPC requires `state` and `details` to be at least 2 characters.
-            let payload = format!(
-               r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":{{"details":"Trakt","state":"sync-{seq}"}}}},"nonce":"{seq}"}}"#
-            );
+            let rpc_act = to_rpc_activity(&activity, true);
             let mut reply = if let Some((_, _, stream)) = conn.as_mut() {
-               ipc_write(stream, IPC_OP_FRAME, &payload)
-                  .and_then(|()| ipc_read_body(stream))
-                  .ok()
+               send_ipc_set_activity(stream, pid, seq, &rpc_act).ok()
             } else {
                None
             };
@@ -462,9 +569,7 @@ fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
                conn = ipc_connect(&app_id, want_user.as_deref())
                   .map(|(user, stream)| (app_id.clone(), user, stream));
                if let Some((_, _, stream)) = conn.as_mut() {
-                  match ipc_write(stream, IPC_OP_FRAME, &payload)
-                     .and_then(|()| ipc_read_body(stream))
-                  {
+                  match send_ipc_set_activity(stream, pid, seq, &rpc_act) {
                      Ok(body) => reply = Some(body),
                      Err(_) => conn = None,
                   }
@@ -474,6 +579,16 @@ fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
                && body.contains("\"ERROR\"")
             {
                log::warn!("gateway send: Discord RPC SET_ACTIVITY rejected: {body}");
+               // Retry without details_url/state_url in case the RPC schema rejects them.
+               if let Some((_, _, stream)) = conn.as_mut() {
+                  seq = seq.wrapping_add(1);
+                  let fallback_act = to_rpc_activity(&activity, false);
+                  if let Ok(retry_body) = send_ipc_set_activity(stream, pid, seq, &fallback_act)
+                     && retry_body.contains("\"ERROR\"")
+                  {
+                     log::warn!("gateway send: Discord RPC retry also rejected: {retry_body}");
+                  }
+               }
             }
          },
          IpcCommand::Clear => {
