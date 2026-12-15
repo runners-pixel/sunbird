@@ -5,6 +5,10 @@
 use std::{
    collections::VecDeque,
    ffi::c_void,
+   io::{
+      Read,
+      Write,
+   },
    panic::{
       self,
       AssertUnwindSafe,
@@ -16,8 +20,10 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      mpsc,
    },
    task::Waker,
+   thread,
    time::{
       Duration,
       Instant,
@@ -106,25 +112,33 @@ struct Stream {
 static FRAMES: Mutex<VecDeque<Frame>> = Mutex::new(VecDeque::new());
 static STREAMS: Mutex<Vec<Stream>> = Mutex::new(Vec::new());
 
-const MAX_OUTGOING_QUEUE: usize = 32;
-const TRIGGER_TTL: Duration = Duration::from_secs(5);
-const HEARTBEAT_REQUEST: &str = r#"{"op":1,"d":null}"#;
-const HEARTBEAT_ACK: &str = r#"{"op":11,"d":null}"#;
+const IPC_OP_HANDSHAKE: u32 = 0;
+const IPC_OP_FRAME: u32 = 1;
+const IPC_MAX_BODY: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
-struct OutgoingOp {
+struct OutgoingFrame {
    op: u32,
+   d:  Option<OutgoingPresence>,
 }
 
-struct OutgoingState {
-   queue:        VecDeque<String>,
-   triggered_at: Option<Instant>,
+#[derive(Deserialize)]
+struct OutgoingPresence {
+   #[serde(default)]
+   activities: Vec<OutgoingActivity>,
 }
 
-static OUTGOING: Mutex<OutgoingState> = Mutex::new(OutgoingState {
-   queue:        VecDeque::new(),
-   triggered_at: None,
-});
+#[derive(Deserialize)]
+struct OutgoingActivity {
+   application_id: Option<String>,
+}
+
+enum IpcCommand {
+   Set { app_id: String },
+   Clear,
+}
+
+static IPC_TX: OnceLock<mpsc::Sender<IpcCommand>> = OnceLock::new();
 
 #[derive(Serialize)]
 struct Dispatch<'a, T> {
@@ -253,45 +267,175 @@ pub fn inject_raw(event: &str, data: &str, expires: Instant) {
    }
 }
 
-/// Queues an outgoing gateway frame `frame_json` to be sent immediately on the
-/// active gateway socket by prompting the gateway task with a synthetic
-/// server heartbeat request (`op: 1`) and swapping its reply in
-/// `start_send_detour`.
+/// Triggers an immediate outgoing presence update (`op: 3`) by nudging
+/// Discord Phoenix's local RPC IPC pipe (`discord-ipc-0..9`). Discord builds
+/// a real `op: 3` frame immediately, which `start_send_detour` then hands to
+/// plugin `gateway_send` hooks to populate with the full activity.
 pub fn send_raw(frame_json: &str) {
-   if INSTALLED.get().is_none() || POLL_NEXT[0].get().is_none() {
+   let Ok(parsed) = serde_json::from_str::<OutgoingFrame>(frame_json) else {
+      return;
+   };
+   if parsed.op != 3 {
       return;
    }
-   let should_trigger = {
-      let mut outgoing = OUTGOING.lock().unwrap_or_else(PoisonError::into_inner);
-      if outgoing.queue.len() >= MAX_OUTGOING_QUEUE {
-         outgoing.queue.pop_front();
-      }
-      outgoing.queue.push_back(frame_json.to_owned());
-      let ready = outgoing
-         .triggered_at
-         .is_none_or(|at| at.elapsed() >= TRIGGER_TTL);
-      if ready {
-         outgoing.triggered_at = Some(Instant::now());
-      }
-      ready
+   let app_id = parsed.d.and_then(|d| {
+      d.activities
+         .into_iter()
+         .rev()
+         .find_map(|act| act.application_id.filter(|id| !id.is_empty()))
+   });
+   let cmd = match app_id {
+      Some(app_id) => IpcCommand::Set { app_id },
+      None => IpcCommand::Clear,
    };
-   if should_trigger {
-      queue_frame(HEARTBEAT_REQUEST.to_owned(), Instant::now() + TRIGGER_TTL);
+   let tx = IPC_TX.get_or_init(|| {
+      let (tx, rx) = mpsc::channel();
+      let _ = thread::Builder::new()
+         .name("sunbird-rpc-nudge".to_owned())
+         .spawn(move || ipc_worker(&rx));
+      tx
+   });
+   let _ = tx.send(cmd);
+}
+
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+
+#[cfg(unix)]
+type IpcStream = std::os::unix::net::UnixStream;
+
+fn open_ipc_stream() -> Option<IpcStream> {
+   #[cfg(windows)]
+   {
+      for i in 0..10 {
+         let path = format!(r"\\.\pipe\discord-ipc-{i}");
+         if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+         {
+            return Some(file);
+         }
+      }
+      None
+   }
+   #[cfg(unix)]
+   {
+      let bases = [
+         std::env::var("XDG_RUNTIME_DIR").ok(),
+         std::env::var("TMPDIR").ok(),
+         std::env::var("TMP").ok(),
+         std::env::var("TEMP").ok(),
+         Some("/tmp".to_owned()),
+      ];
+      for base in bases.into_iter().flatten() {
+         for i in 0..10 {
+            let path = format!("{base}/discord-ipc-{i}");
+            if let Ok(stream) = std::os::unix::net::UnixStream::connect(&path) {
+               let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+               let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+               return Some(stream);
+            }
+         }
+      }
+      None
    }
 }
 
-fn take_pending_outgoing() -> Option<(String, bool)> {
-   let mut outgoing = OUTGOING.lock().unwrap_or_else(PoisonError::into_inner);
-   if !outgoing
-      .triggered_at
-      .is_some_and(|at| at.elapsed() < TRIGGER_TTL)
-   {
-      return None;
+fn ipc_write(stream: &mut IpcStream, opcode: u32, payload: &str) -> std::io::Result<()> {
+   let bytes = payload.as_bytes();
+   let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+   let mut header = [0u8; 8];
+   header[..4].copy_from_slice(&opcode.to_le_bytes());
+   header[4..8].copy_from_slice(&len.to_le_bytes());
+   stream.write_all(&header)?;
+   stream.write_all(bytes)?;
+   stream.flush()
+}
+
+fn ipc_read(stream: &mut IpcStream) -> std::io::Result<()> {
+   let mut header = [0u8; 8];
+   stream.read_exact(&mut header)?;
+   let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+   if len > IPC_MAX_BODY {
+      return Err(std::io::Error::new(
+         std::io::ErrorKind::InvalidData,
+         "ipc frame too large",
+      ));
    }
-   let frame = outgoing.queue.pop_front()?;
-   let more = !outgoing.queue.is_empty();
-   outgoing.triggered_at = more.then(Instant::now);
-   Some((frame, more))
+   let mut buf = vec![0u8; len];
+   stream.read_exact(&mut buf)
+}
+
+fn ipc_connect(app_id: &str) -> Option<IpcStream> {
+   for attempt in 0..10 {
+      if let Some(mut stream) = open_ipc_stream() {
+         let handshake = format!(r#"{{"v":1,"client_id":"{app_id}"}}"#);
+         if ipc_write(&mut stream, IPC_OP_HANDSHAKE, &handshake).is_ok()
+            && ipc_read(&mut stream).is_ok()
+         {
+            log::info!("gateway send: connected to Discord RPC IPC for app {app_id}");
+            return Some(stream);
+         }
+      }
+      if attempt < 9 {
+         thread::sleep(Duration::from_secs(1));
+      }
+   }
+   log::warn!("gateway send: could not connect to Discord RPC IPC");
+   None
+}
+
+fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
+   let pid = std::process::id();
+   let mut conn: Option<(String, IpcStream)> = None;
+   let mut seq: u64 = 0;
+
+   while let Ok(mut cmd) = rx.recv() {
+      // Drain burst updates so only the latest state is sent.
+      while let Ok(newer) = rx.try_recv() {
+         cmd = newer;
+      }
+
+      match cmd {
+         IpcCommand::Set { app_id } => {
+            if conn.as_ref().is_some_and(|(id, _)| id != &app_id) {
+               conn = None;
+            }
+            if conn.is_none() {
+               conn = ipc_connect(&app_id).map(|stream| (app_id.clone(), stream));
+            }
+            seq = seq.wrapping_add(1);
+            let payload = format!(
+               r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":{{"details":"Trakt","state":"{seq}"}}}},"nonce":"{seq}"}}"#
+            );
+            let sent = if let Some((_, stream)) = conn.as_mut() {
+               ipc_write(stream, IPC_OP_FRAME, &payload).is_ok() && ipc_read(stream).is_ok()
+            } else {
+               false
+            };
+            if !sent {
+               conn = ipc_connect(&app_id).map(|stream| (app_id.clone(), stream));
+               if let Some((_, stream)) = conn.as_mut()
+                  && (ipc_write(stream, IPC_OP_FRAME, &payload).is_err()
+                     || ipc_read(stream).is_err())
+               {
+                  conn = None;
+               }
+            }
+         },
+         IpcCommand::Clear => {
+            if let Some((_, mut stream)) = conn.take() {
+               seq = seq.wrapping_add(1);
+               let payload = format!(
+                  r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":null}},"nonce":"{seq}"}}"#
+               );
+               let _ = ipc_write(&mut stream, IPC_OP_FRAME, &payload);
+               let _ = ipc_read(&mut stream);
+            }
+         },
+      }
+   }
 }
 
 fn encode_dispatch(event: &str, data: &impl Serialize) -> serde_json::Result<String> {
@@ -477,17 +621,6 @@ unsafe extern "C" fn start_send_detour(
             return;
          };
          if !text.trim_start().starts_with('{') {
-            return;
-         }
-         if serde_json::from_str::<OutgoingOp>(text).is_ok_and(|frame| frame.op == 1)
-            && let Some((replacement, more)) = take_pending_outgoing()
-         {
-            // SAFETY: msg.payload is an owned host String.
-            unsafe { replace_host_string(&mut msg.payload, replacement.as_bytes(), installed) };
-            queue_frame(HEARTBEAT_ACK.to_owned(), Instant::now() + TRIGGER_TTL);
-            if more {
-               queue_frame(HEARTBEAT_REQUEST.to_owned(), Instant::now() + TRIGGER_TTL);
-            }
             return;
          }
          match observe_send(text) {
