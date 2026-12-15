@@ -62,6 +62,7 @@ members  = [
   "stream-codec-selector",
   "taptap",
   "text-replace",
+  "trakt-rich-presence",
   "translate",
   "typing-indicator",
   "unsuppress-embeds",

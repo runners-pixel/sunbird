@@ -1,0 +1,40 @@
+name: build-plugins
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-trakt-rich-presence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+
+      - name: Install Rust toolchains
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup toolchain install nightly-2026-11-20 --profile minimal --component rust-src --target wasm32-unknown-unknown
+
+      - name: Build trakt-rich-presence plugin
+        run: |
+          cargo run --release -p plugin-pack -- plugins/trakt-rich-presence --out dist
+          ls -lh dist/
+
+      - name: Upload trakt-rich-presence.wasm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trakt-rich-presence-wasm
+          path: dist/trakt-rich-presence.wasm
+          if-no-files-found: error

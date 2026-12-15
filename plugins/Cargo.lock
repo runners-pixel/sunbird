@@ -674,6 +674,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "trakt-rich-presence"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "translate"
 version = "0.3.1"
 dependencies = [
