@@ -447,23 +447,33 @@ fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
                   .map(|(user, stream)| (app_id.clone(), user, stream));
             }
             seq = seq.wrapping_add(1);
+            // Discord RPC requires `state` and `details` to be at least 2 characters.
             let payload = format!(
-               r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":{{"details":"Trakt","state":"{seq}"}}}},"nonce":"{seq}"}}"#
+               r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":{{"details":"Trakt","state":"sync-{seq}"}}}},"nonce":"{seq}"}}"#
             );
-            let sent = if let Some((_, _, stream)) = conn.as_mut() {
-               ipc_write(stream, IPC_OP_FRAME, &payload).is_ok() && ipc_read_body(stream).is_ok()
+            let mut reply = if let Some((_, _, stream)) = conn.as_mut() {
+               ipc_write(stream, IPC_OP_FRAME, &payload)
+                  .and_then(|()| ipc_read_body(stream))
+                  .ok()
             } else {
-               false
+               None
             };
-            if !sent {
+            if reply.is_none() {
                conn = ipc_connect(&app_id, want_user.as_deref())
                   .map(|(user, stream)| (app_id.clone(), user, stream));
-               if let Some((_, _, stream)) = conn.as_mut()
-                  && (ipc_write(stream, IPC_OP_FRAME, &payload).is_err()
-                     || ipc_read_body(stream).is_err())
-               {
-                  conn = None;
+               if let Some((_, _, stream)) = conn.as_mut() {
+                  match ipc_write(stream, IPC_OP_FRAME, &payload)
+                     .and_then(|()| ipc_read_body(stream))
+                  {
+                     Ok(body) => reply = Some(body),
+                     Err(_) => conn = None,
+                  }
                }
+            }
+            if let Some(body) = reply
+               && body.contains("\"ERROR\"")
+            {
+               log::warn!("gateway send: Discord RPC SET_ACTIVITY rejected: {body}");
             }
          },
          IpcCommand::Clear => {
