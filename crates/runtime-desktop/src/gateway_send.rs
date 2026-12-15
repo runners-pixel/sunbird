@@ -325,8 +325,8 @@ pub fn send_raw(frame_json: &str) {
    }
    let matched = parsed.d.and_then(|d| {
       d.activities.into_iter().rev().find_map(|act| {
-         let app_id = act.application_id.as_deref()?;
-         (!app_id.is_empty()).then(|| (app_id.to_owned(), act))
+         let app_id = act.application_id.clone().filter(|id| !id.is_empty())?;
+         Some((app_id, act))
       })
    });
    let cmd = match matched {
