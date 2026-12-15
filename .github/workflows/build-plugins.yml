@@ -16,10 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install binaryen (wasm-opt)
+      - name: Install latest binaryen (wasm-opt)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y binaryen
+          TAG=$(curl -fsSL https://api.github.com/repos/WebAssembly/binaryen/releases/latest | jq -r .tag_name)
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${TAG}/binaryen-${TAG}-x86_64-linux.tar.gz" -o /tmp/binaryen.tar.gz
+          tar -xzf /tmp/binaryen.tar.gz -C /tmp
+          echo "/tmp/binaryen-${TAG}/bin" >> "$GITHUB_PATH"
+          "/tmp/binaryen-${TAG}/bin/wasm-opt" --version
 
       - name: Install Rust toolchains
         run: |
