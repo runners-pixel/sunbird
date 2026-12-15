@@ -304,20 +304,35 @@ type IpcStream = std::fs::File;
 #[cfg(unix)]
 type IpcStream = std::os::unix::net::UnixStream;
 
-fn open_ipc_stream() -> Option<IpcStream> {
+#[derive(Deserialize)]
+struct IpcReadyFrame {
+   data: Option<IpcReadyData>,
+}
+
+#[derive(Deserialize)]
+struct IpcReadyData {
+   user: Option<IpcReadyUser>,
+}
+
+#[derive(Deserialize)]
+struct IpcReadyUser {
+   id: Option<String>,
+}
+
+fn current_front_user() -> Option<String> {
+   let state = phoenix_runtime::state()?;
+   phoenix_runtime::store::front_account(&state.files_dir())
+}
+
+fn open_ipc_at(index: u32) -> Option<IpcStream> {
    #[cfg(windows)]
    {
-      for i in 0..10 {
-         let path = format!(r"\\.\pipe\discord-ipc-{i}");
-         if let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-         {
-            return Some(file);
-         }
-      }
-      None
+      let path = format!(r"\\.\pipe\discord-ipc-{index}");
+      std::fs::OpenOptions::new()
+         .read(true)
+         .write(true)
+         .open(&path)
+         .ok()
    }
    #[cfg(unix)]
    {
@@ -329,13 +344,11 @@ fn open_ipc_stream() -> Option<IpcStream> {
          Some("/tmp".to_owned()),
       ];
       for base in bases.into_iter().flatten() {
-         for i in 0..10 {
-            let path = format!("{base}/discord-ipc-{i}");
-            if let Ok(stream) = std::os::unix::net::UnixStream::connect(&path) {
-               let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-               let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-               return Some(stream);
-            }
+         let path = format!("{base}/discord-ipc-{index}");
+         if let Ok(stream) = std::os::unix::net::UnixStream::connect(&path) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            return Some(stream);
          }
       }
       None
@@ -353,7 +366,7 @@ fn ipc_write(stream: &mut IpcStream, opcode: u32, payload: &str) -> std::io::Res
    stream.flush()
 }
 
-fn ipc_read(stream: &mut IpcStream) -> std::io::Result<()> {
+fn ipc_read_body(stream: &mut IpcStream) -> std::io::Result<String> {
    let mut header = [0u8; 8];
    stream.read_exact(&mut header)?;
    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
@@ -364,19 +377,43 @@ fn ipc_read(stream: &mut IpcStream) -> std::io::Result<()> {
       ));
    }
    let mut buf = vec![0u8; len];
-   stream.read_exact(&mut buf)
+   stream.read_exact(&mut buf)?;
+   Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn ipc_connect(app_id: &str) -> Option<IpcStream> {
+fn ipc_connect(app_id: &str, want_user: Option<&str>) -> Option<(Option<String>, IpcStream)> {
+   let handshake = format!(r#"{{"v":1,"client_id":"{app_id}"}}"#);
    for attempt in 0..10 {
-      if let Some(mut stream) = open_ipc_stream() {
-         let handshake = format!(r#"{{"v":1,"client_id":"{app_id}"}}"#);
-         if ipc_write(&mut stream, IPC_OP_HANDSHAKE, &handshake).is_ok()
-            && ipc_read(&mut stream).is_ok()
-         {
-            log::info!("gateway send: connected to Discord RPC IPC for app {app_id}");
-            return Some(stream);
+      let mut fallback: Option<(Option<String>, IpcStream)> = None;
+      for i in 0..10 {
+         let Some(mut stream) = open_ipc_at(i) else {
+            continue;
+         };
+         if ipc_write(&mut stream, IPC_OP_HANDSHAKE, &handshake).is_err() {
+            continue;
          }
+         let Ok(body) = ipc_read_body(&mut stream) else {
+            continue;
+         };
+         let user_id = serde_json::from_str::<IpcReadyFrame>(&body)
+            .ok()
+            .and_then(|frame| frame.data)
+            .and_then(|data| data.user)
+            .and_then(|user| user.id);
+
+         if want_user.is_none() || user_id.as_deref() == want_user {
+            log::info!(
+               "gateway send: connected to discord-ipc-{i} for app {app_id}"
+            );
+            return Some((user_id, stream));
+         }
+         if fallback.is_none() {
+            fallback = Some((user_id, stream));
+         }
+      }
+      if let Some(conn) = fallback {
+         log::info!("gateway send: connected to fallback Discord RPC IPC for app {app_id}");
+         return Some(conn);
       }
       if attempt < 9 {
          thread::sleep(Duration::from_secs(1));
@@ -388,7 +425,7 @@ fn ipc_connect(app_id: &str) -> Option<IpcStream> {
 
 fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
    let pid = std::process::id();
-   let mut conn: Option<(String, IpcStream)> = None;
+   let mut conn: Option<(String, Option<String>, IpcStream)> = None;
    let mut seq: u64 = 0;
 
    while let Ok(mut cmd) = rx.recv() {
@@ -399,39 +436,44 @@ fn ipc_worker(rx: &mpsc::Receiver<IpcCommand>) {
 
       match cmd {
          IpcCommand::Set { app_id } => {
-            if conn.as_ref().is_some_and(|(id, _)| id != &app_id) {
+            let want_user = current_front_user();
+            if conn.as_ref().is_some_and(|(id, user, _)| {
+               id != &app_id || (want_user.is_some() && user.as_deref() != want_user.as_deref())
+            }) {
                conn = None;
             }
             if conn.is_none() {
-               conn = ipc_connect(&app_id).map(|stream| (app_id.clone(), stream));
+               conn = ipc_connect(&app_id, want_user.as_deref())
+                  .map(|(user, stream)| (app_id.clone(), user, stream));
             }
             seq = seq.wrapping_add(1);
             let payload = format!(
                r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":{{"details":"Trakt","state":"{seq}"}}}},"nonce":"{seq}"}}"#
             );
-            let sent = if let Some((_, stream)) = conn.as_mut() {
-               ipc_write(stream, IPC_OP_FRAME, &payload).is_ok() && ipc_read(stream).is_ok()
+            let sent = if let Some((_, _, stream)) = conn.as_mut() {
+               ipc_write(stream, IPC_OP_FRAME, &payload).is_ok() && ipc_read_body(stream).is_ok()
             } else {
                false
             };
             if !sent {
-               conn = ipc_connect(&app_id).map(|stream| (app_id.clone(), stream));
-               if let Some((_, stream)) = conn.as_mut()
+               conn = ipc_connect(&app_id, want_user.as_deref())
+                  .map(|(user, stream)| (app_id.clone(), user, stream));
+               if let Some((_, _, stream)) = conn.as_mut()
                   && (ipc_write(stream, IPC_OP_FRAME, &payload).is_err()
-                     || ipc_read(stream).is_err())
+                     || ipc_read_body(stream).is_err())
                {
                   conn = None;
                }
             }
          },
          IpcCommand::Clear => {
-            if let Some((_, mut stream)) = conn.take() {
+            if let Some((_, _, mut stream)) = conn.take() {
                seq = seq.wrapping_add(1);
                let payload = format!(
                   r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":null}},"nonce":"{seq}"}}"#
                );
                let _ = ipc_write(&mut stream, IPC_OP_FRAME, &payload);
-               let _ = ipc_read(&mut stream);
+               let _ = ipc_read_body(&mut stream);
             }
          },
       }
