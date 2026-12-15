@@ -595,7 +595,7 @@ async fn fetch_text(
    headers: Vec<(String, String)>,
    body: Option<Vec<u8>>,
 ) -> Option<String> {
-   let response = match fetch(&HttpRequest {
+   let response = match fetch(HttpRequest {
       method,
       url: url.to_owned(),
       headers,
@@ -1205,7 +1205,7 @@ async fn get_application_asset(key: &str) -> Option<String> {
          urls: vec![key.to_owned()],
       }
       .to_json();
-      let res = discord_send(&Write {
+      let res = discord_send(Write {
          method: WriteMethod::Post,
          path:   format!("/applications/{TRAKT_APP_ID}/external-assets"),
          body:   Some(body),
@@ -1226,7 +1226,7 @@ async fn get_application_asset(key: &str) -> Option<String> {
          format!("mp:{path}")
       }
    } else {
-      let res = discord::get(&format!("/oauth2/applications/{TRAKT_APP_ID}/assets"))
+      let res = discord::get(format!("/oauth2/applications/{TRAKT_APP_ID}/assets"))
          .await
          .ok()?;
       if !(200..300).contains(&res.status) {
