@@ -47,6 +47,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Build phoenix-loader (Windows x86_64)
         env:
           RUSTFLAGS: -C target-feature=+crt-static

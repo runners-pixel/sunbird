@@ -353,8 +353,8 @@ pub fn send_frame(op: u32, d_json: &str) -> bool {
       return false;
    }
    let frame = format!(r#"{{"op":{op},"d":{d_json}}}"#);
-   if let Some(state) = crate::state() {
-      state.platform().send_gateway_frame(&frame);
+   if let Some(platform) = crate::platform() {
+      platform.send_gateway_frame(&frame);
    }
    true
 }
