@@ -52,6 +52,8 @@ jobs:
       - name: Build phoenix-loader (Windows x86_64)
         env:
           RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
           cargo build --release -p phoenix-loader
           Get-Item target\release\phoenix.dll | Select-Object Name, Length
