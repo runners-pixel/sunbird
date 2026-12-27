@@ -14,7 +14,7 @@ jobs:
   build-trakt-rich-presence:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install latest binaryen (wasm-opt)
         run: |
@@ -36,7 +36,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload trakt-rich-presence.wasm artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trakt-rich-presence-wasm
           path: dist/trakt-rich-presence.wasm
@@ -45,7 +45,7 @@ jobs:
   build-windows-loader:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: Swatinem/rust-cache@v2
 
@@ -59,7 +59,7 @@ jobs:
           Get-Item target\release\phoenix.dll | Select-Object Name, Length
 
       - name: Upload phoenix.dll artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: phoenix-windows-x86_64-dll
           path: target/release/phoenix.dll
