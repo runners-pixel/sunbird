@@ -4,6 +4,7 @@
 
 #![cfg(any(target_os = "android", target_os = "ios"))]
 
+#[cfg(target_os = "android")] mod app_icon;
 mod bridge;
 mod debug;
 mod discord;
@@ -14,7 +15,10 @@ mod favorite_media;
 #[cfg(target_os = "android")] mod fonts;
 #[cfg(target_os = "android")] mod gate;
 #[cfg(target_os = "ios")] mod foundation;
+mod history;
+#[cfg(target_os = "ios")] mod objc;
 mod host;
+mod icons;
 #[cfg(target_os = "android")] mod install;
 mod js;
 #[cfg(target_os = "android")] mod jvm;
@@ -50,11 +54,13 @@ use phoenix_runtime::update::{
 use phoenix_runtime::{
    ButtonSpec,
    ChoiceSpec,
+   Decoration,
    Error,
    Here,
    Holding,
    Look,
    LookError,
+   MenuSide,
    MountSlot,
    Notice,
    PageControl,
@@ -135,6 +141,17 @@ impl Platform for Mobile {
       body: Vec<u8>,
    ) -> Result<Response, DiscordError> {
       discord::send(method, path, headers, body)
+   }
+
+   fn discord_as(
+      &self,
+      user: u64,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      discord::send_as(user, method, path, headers, body)
    }
 
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
@@ -279,6 +296,14 @@ impl Platform for Mobile {
       patches::commands::queue_insert_composer(text)
    }
 
+   fn fetched_message(&self, id: u64) -> Option<std::sync::Arc<str>> {
+      history::message(id)
+   }
+
+   fn composer_text(&self) -> Option<String> {
+      patches::commands::composer_text()
+   }
+
    fn command_added(
       &self,
       command: &phoenix_runtime::WasmCommand,
@@ -294,7 +319,8 @@ impl Platform for Mobile {
       match MobileTweak::try_from(tweak)? {
          MobileTweak::StreamCodecs(options) => phoenix_runtime::codecs::take(options),
          MobileTweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
-         MobileTweak::OpenUnloadedUsers => Ok(Holding::Tweak(patches::mentions::take())),
+         MobileTweak::OpenUnloadedUsers => Ok(Holding::Tweak(patches::mentions::HOLDS.take())),
+         MobileTweak::NoDeleteConfirm => Ok(Holding::Tweak(patches::delete_confirm::HOLDS.take())),
          #[cfg(target_arch = "aarch64")]
          MobileTweak::FavoriteMedia => favorite_media::take().map(Holding::Tweak),
          #[cfg(not(target_arch = "aarch64"))]
@@ -310,7 +336,9 @@ impl Platform for Mobile {
       match holding {
          #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
          Holding::Tweak(id) if favorite_media::release(id) => {},
-         Holding::Tweak(id) if patches::mentions::release(id) => {},
+         Holding::Tweak(id)
+            if patches::mentions::HOLDS.release(id)
+               || patches::delete_confirm::HOLDS.release(id) => {},
          Holding::Tweak(id) => bridge::enable_haptics(id),
          Holding::StreamCodecs(id) => phoenix_runtime::codecs::release(id),
          Holding::Hidden(id) => patches::hidden::unhide(id),
@@ -323,6 +351,11 @@ impl Platform for Mobile {
 
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       patches::double_tap::set(on);
+      Ok(())
+   }
+
+   fn message_clicks(&self, on: bool) -> Result<(), UiRefusal> {
+      patches::double_tap::set_clicks(on);
       Ok(())
    }
 
@@ -355,7 +388,7 @@ impl Platform for Mobile {
                .then_some(())
                .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
          },
-         Look::Fonts { .. } => Err(LookError::NotOnThisPlatform),
+         Look::Fonts { .. } | Look::Timestamps(_) => Err(LookError::NotOnThisPlatform),
       }
    }
 
@@ -395,7 +428,7 @@ impl Platform for Mobile {
 
    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
       picker::open(url).map_err(|err| {
-         log::warn!("open {url}: {err}");
+         log::warn!("open URL: {err}");
          UiRefusal::Failed
       })
    }
@@ -548,13 +581,13 @@ impl Platform for Mobile {
       patches::tree::close(id);
    }
 
-   fn choose(
+   fn open_choice(
       &self,
       title: Option<&str>,
       message: Option<&str>,
       options: &[ChoiceSpec],
-   ) -> Result<Option<u32>, UiRefusal> {
-      patches::wasm::choose(title, message, options)
+   ) -> Result<phoenix_runtime::OpenChoice, UiRefusal> {
+      patches::wasm::open_choice(title, message, options)
    }
 
    fn action_added(&self, action: &WasmAction) -> Result<(), UiRefusal> {
@@ -563,6 +596,18 @@ impl Platform for Mobile {
 
    fn action_removed(&self, action: &WasmAction) {
       patches::wasm::action_removed(action);
+   }
+
+   fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
+      side.on_mobile(row)?;
+      patches::wasm::action_to_top(id)
+   }
+
+   fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
+      if decoration == Decoration::TimeoutTooltip {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      Ok(())
    }
 
    fn decorator_added(&self, decorator: &WasmDecorator) {
